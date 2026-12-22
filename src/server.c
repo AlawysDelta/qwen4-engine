@@ -168,7 +168,7 @@ typedef struct { const char *s; size_t n; } stop_string;
 typedef struct {
     conn        *c;
     const json  *req;
-    int          chat, stream, usage;
+    int          chat, stream, usage, per_token;    // per_token: every event of the stream carries timings
     char         id[40];
     long long    created;
 
@@ -185,11 +185,13 @@ typedef struct {
     sbuf         held;       // text that may be the start of a stop string
     sbuf         reasoning, content, calls;   // the whole reply, when not streaming
     int          n_calls;
+    eng_stats    now;        // stats as of the tokens being passed on
 } job;
 
 static void on_event(void *user, eng_event ev, int32_t token, const eng_stats *stats) {
     job *j = user;
     AcquireSRWLockExclusive(&j->lock);
+    if (stats) j->stats = *stats;
     if (ev == ENG_TOKEN) {
         if (j->n_tokens == j->cap) {
             j->cap = j->cap ? j->cap * 2 : 1024;
@@ -199,7 +201,6 @@ static void on_event(void *user, eng_event ev, int32_t token, const eng_stats *s
         j->tokens[j->n_tokens++] = token;
     } else {
         j->end = ev;
-        if (stats) j->stats = *stats;
         j->done = 1;
     }
     WakeConditionVariable(&j->changed);
@@ -214,6 +215,28 @@ static void event_begin(job *j) {
 }
 
 static void event_end(job *j) { sb_puts(&j->c->out, "}\n\n"); }
+
+static double per_second(int n, double s) { return s > 0 ? n / s : 0; }
+
+// The first line of fields is llama.cpp's, with its meaning: the first token of a reply is left out of its speed.
+static void add_timings(sbuf *b, const eng_stats *s) {
+    int read = s->prompt_tokens - s->cached_tokens, timed = s->timed_tokens;
+    double read_speed = per_second(read, s->prompt_s);
+    sb_printf(b, "\"timings\":{\"cache_n\":%d,\"prompt_n\":%d,\"prompt_ms\":%.3f,\"prompt_per_token_ms\":%.3f,\"prompt_per_second\":%.2f,"
+              "\"predicted_n\":%d,\"predicted_ms\":%.3f,\"predicted_per_token_ms\":%.3f,\"predicted_per_second\":%.2f,\"draft_n\":%d,\"draft_n_accepted\":%d,"
+              "\"prompt_tokens_per_second\":%.2f,\"queue_ms\":%.1f}",
+              s->cached_tokens, read, s->prompt_s * 1e3, read ? s->prompt_s * 1e3 / read : 0, read_speed,
+              s->output_tokens, s->decode_s * 1e3, timed ? s->decode_s * 1e3 / timed : 0, per_second(timed, s->decode_s), s->drafted, s->accepted,
+              read_speed, s->queue_s * 1e3);
+}
+
+static void part_end(job *j) {
+    if (j->per_token) {
+        sb_puts(&j->c->out, ",");
+        add_timings(&j->c->out, &j->now);
+    }
+    event_end(j);
+}
 
 static void add_call_id(sbuf *b) {
     static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -248,7 +271,7 @@ static void on_part(void *user, chat_part part, int call, const char *s, size_t 
         sb_puts(b, ",\"choices\":[{\"index\":0,\"text\":");
         sb_json(b, s, n);
         sb_puts(b, ",\"finish_reason\":null}]");
-        event_end(j);
+        part_end(j);
         return;
     }
     sb_puts(b, ",\"choices\":[{\"index\":0,\"delta\":{");
@@ -267,7 +290,7 @@ static void on_part(void *user, chat_part part, int call, const char *s, size_t 
         sb_json(b, s, n);
     }
     sb_puts(b, "},\"finish_reason\":null}]");
-    event_end(j);
+    part_end(j);
 }
 
 // Gives held text to the parser, up to a stop string if there is one. What may be the start of one waits, unless final.
@@ -306,16 +329,6 @@ static void add_usage(sbuf *b, const eng_stats *s) {
     sb_printf(b, "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
               "\"prompt_tokens_details\":{\"cached_tokens\":%d}}",
               s->prompt_tokens, s->output_tokens, s->prompt_tokens + s->output_tokens, s->cached_tokens);
-}
-
-static double per_second(int n, double s) { return s > 0 ? n / s : 0; }
-
-static void add_timings(sbuf *b, const eng_stats *s) {
-    sb_printf(b, "\"timings\":{\"prompt_tokens_per_second\":%.2f,\"predicted_per_second\":%.2f,\"prompt_n\":%d,\"cache_n\":%d,"
-              "\"predicted_n\":%d,\"queue_ms\":%.1f,\"prompt_ms\":%.1f,\"predicted_ms\":%.1f,\"draft_n\":%d,\"draft_n_accepted\":%d}",
-              per_second(s->prompt_tokens - s->cached_tokens, s->prompt_s), per_second(s->output_tokens, s->decode_s),
-              s->prompt_tokens - s->cached_tokens, s->cached_tokens, s->output_tokens,
-              s->queue_s * 1e3, s->prompt_s * 1e3, s->decode_s * 1e3, s->drafted, s->accepted);
 }
 
 static void finish_stream(job *j, const char *reason, const char *error) {
@@ -417,6 +430,7 @@ static void run_job(job *j, int id) {
         if (n) memcpy(batch, j->tokens + used, n * sizeof *batch);
         used += n;
         done = j->done && used == j->n_tokens;
+        j->now = j->stats;
         ReleaseSRWLockExclusive(&j->lock);
 
         if (!cancelled) {
@@ -504,7 +518,7 @@ static void log_job(const job *j) {
     fprintf(stderr, "%s %s: prompt %d (%d cached) at %.0f t/s, reply %d at %.1f t/s, waited %.1f s\n",
             j->id, j->stopped ? "stop string" : names[j->end], s->prompt_tokens, s->cached_tokens,
             per_second(s->prompt_tokens - s->cached_tokens, s->prompt_s), s->output_tokens,
-            per_second(s->output_tokens, s->decode_s), s->queue_s);
+            per_second(s->timed_tokens, s->decode_s), s->queue_s);
 }
 
 static void handle_completion(conn *c, int chat) {
@@ -539,6 +553,7 @@ static void handle_completion(conn *c, int chat) {
 
     j.stream = json_bool(req, "stream", 0);
     j.usage = json_bool(json_get(req, "stream_options"), "include_usage", 0);
+    j.per_token = json_bool(req, "timings_per_token", 0);
     j.parser = chat_parser_new(prompt.tools, !chat ? CHAT_RAW : prompt.thinking ? CHAT_START_THINKING : CHAT_START_CONTENT, on_part, &j);
     eng_sampling sampling = read_sampling(req);
     int id = eng_submit(ids, n, &sampling, on_event, &j);
@@ -559,6 +574,63 @@ end:
     json_free(&doc);
 }
 
+// ---- metrics ----
+
+static void metric(sbuf *b, const char *name, const char *type, const char *help, double value) {
+    sb_printf(b, "# HELP %s %s\n# TYPE %s %s\n%s ", name, help, name, type, name);
+    sb_printf(b, value == (double)(long long)value ? "%.0f\n" : "%.6f\n", value);
+}
+
+// Prometheus text. The llamacpp: names, types and meaning are those of llama.cpp's server, so its dashboards work here.
+static void reply_metrics(conn *c) {
+    static const char C[] = "counter", G[] = "gauge";
+    eng_metrics m;
+    sbuf b = {0};
+    char head[256];
+    eng_measure(&m);
+    metric(&b, "llamacpp:prompt_tokens_total", C, "Number of prompt tokens processed, excluding cached tokens", m.prompt_tokens);
+    metric(&b, "llamacpp:prompt_tokens_cached_total", C, "Number of prompt tokens reused from the cache", m.cached_tokens);
+    metric(&b, "llamacpp:prompt_seconds_total", C, "Total time spent processing prompts", m.prompt_s);
+    metric(&b, "llamacpp:tokens_predicted_total", C, "Number of generation tokens processed", m.output_tokens);
+    metric(&b, "llamacpp:tokens_predicted_seconds_total", C, "Total time spent generating tokens", m.output_s);
+    metric(&b, "llamacpp:n_decode_total", C, "Total number of runs of the model (writing steps and prompt chunks), excluding the drafter", m.passes);
+    metric(&b, "llamacpp:n_tokens_max", C, "Largest observed sequence length (prompt + generation)", m.longest);
+    metric(&b, "llamacpp:kv_preemptions_total", C, "Requests paused to recompute later because the chat memory was full", m.preempted);
+    metric(&b, "llamacpp:kv_preempted_tokens_total", C, "Tokens whose chat memory was freed by preemption and must be recomputed", m.preempted_tokens);
+    metric(&b, "llamacpp:spec_decode_num_draft_tokens_total", C, "Speculative: Total draft tokens checked by the model", m.drafted);
+    metric(&b, "llamacpp:spec_decode_num_accepted_tokens_total", C, "Speculative: Total draft tokens accepted by the model", m.accepted);
+    metric(&b, "llamacpp:spec_decode_num_drafts_total", C, "Speculative: Total speculative decoding verification steps", m.drafts);
+    metric(&b, "llamacpp:prompt_cache_disk_saves_total", C, "Disk prompt cache: Number of chats saved", m.saves);
+    metric(&b, "llamacpp:prompt_cache_disk_save_bytes_total", C, "Disk prompt cache: Number of bytes written", m.saved_bytes);
+    metric(&b, "llamacpp:prompt_cache_disk_save_seconds_total", C, "Disk prompt cache: Total time spent saving chats", m.save_s);
+    metric(&b, "llamacpp:prompt_cache_disk_loads_total", C, "Disk prompt cache: Number of chats loaded", m.loads);
+    metric(&b, "llamacpp:prompt_cache_disk_load_bytes_total", C, "Disk prompt cache: Number of bytes read", m.loaded_bytes);
+    metric(&b, "llamacpp:prompt_cache_disk_load_seconds_total", C, "Disk prompt cache: Total time spent loading chats", m.load_s);
+    metric(&b, "llamacpp:prompt_cache_disk_evictions_total", C, "Disk prompt cache: Number of chats removed to stay under the size limit", m.evicted);
+    metric(&b, "llamacpp:prompt_tokens_seconds", G, "Average prompt throughput in tokens/s", m.prompt_rate);
+    metric(&b, "llamacpp:predicted_tokens_seconds", G, "Average generation throughput in tokens/s", m.output_rate);
+    metric(&b, "llamacpp:requests_processing", G, "Number of requests processing", m.active);
+    metric(&b, "llamacpp:requests_deferred", G, "Number of requests deferred", m.waiting);
+    metric(&b, "llamacpp:n_busy_slots_per_decode", G, "Average number of busy slots per run of the model", m.passes ? (double)m.busy / m.passes : 0);
+    metric(&b, "llamacpp:prompt_cache_disk_files", G, "Disk prompt cache: Number of chats stored (all in one file)", m.stored);
+    metric(&b, "llamacpp:prompt_cache_disk_bytes", G, "Disk prompt cache: Bytes in use", m.stored_bytes);
+    if (m.drafts) {
+        static const char name[] = "llamacpp:spec_decode_num_accepted_tokens_per_pos_total";
+        sb_printf(&b, "# HELP %s Accepted tokens per draft position\n# TYPE %s counter\n", name, name);
+        for (int i = 0; i < ENG_GUESSES; i++) sb_printf(&b, "%s{position=\"%d\"} %llu\n", name, i, (unsigned long long)m.accepted_at[i]);
+    }
+    metric(&b, "qwen4:paused", G, "1 while the engine is paused and its GPU memory is free", m.paused);
+    metric(&b, "qwen4:vram_used_bytes", G, "GPU memory the engine holds", m.vram);
+    metric(&b, "qwen4:context_max_tokens", G, "Longest prompt + reply one chat may have", m.max_ctx);
+    metric(&b, "qwen4:steps_total", C, "Writing steps, each shared by all chats that are replying", m.steps);
+    metric(&b, "qwen4:step_seconds_total", C, "Total time of the writing steps", m.step_s);
+    metric(&b, "qwen4:experts_swapped_total", C, "Experts copied into GPU memory in place of others", m.swapped);
+    send_all(c, head, snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: %zu\r\nConnection: %s\r\n\r\n",
+                               b.n, c->keep_alive ? "keep-alive" : "close"));
+    send_all(c, b.p, b.n);
+    sb_free(&b);
+}
+
 static void handle(conn *c) {
     int get = !strcmp(c->method, "GET"), post = !strcmp(c->method, "POST");
     char text[4096] = "";
@@ -574,7 +646,8 @@ static void handle(conn *c) {
                   _time64(NULL), eng_max_ctx(), tok_vocab_size());
         reply(c, 200, b.p, b.n);
         sb_free(&b);
-    } else if (PATH("/v1/chat/completions") && post) handle_completion(c, 1);
+    } else if (PATH("/metrics")) get ? reply_metrics(c) : reply_error(c, 405, "wrong method for this path");
+    else if (PATH("/v1/chat/completions") && post) handle_completion(c, 1);
     else if (PATH("/v1/completions") && post) handle_completion(c, 0);
     else if ((PATH("/pause") || PATH("/resume")) && post) {
         int pause = PATH("/pause");
