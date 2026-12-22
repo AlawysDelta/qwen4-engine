@@ -44,6 +44,12 @@ By default there is no password on the API and it listens on this PC only. Files
 
 Options: `--host 127.0.0.1 --port 9932 --ctx 262144 --vram GIB --draft 4 --shelf 10 --model FILE --ngram FILE`. Without `--vram` the engine takes what other programs leave free on the card. `--ctx` is the most tokens all chats together may keep on the card (they only take the room they use), `--shelf` the most disk space (GiB) for chats that no longer fit there.
 
+## Metrics
+
+`GET /metrics` gives Prometheus text with the names, types and meaning of llama.cpp's server (`llamacpp:prompt_tokens_total`, `llamacpp:predicted_tokens_seconds`, `llamacpp:requests_deferred`...), so its dashboards work here. It answers during a pause too. As in llama.cpp, a reply counts when it ends, and the two `..._tokens_seconds` gauges are averages since the previous scrape, whoever made it: for graphs, `rate(llamacpp:tokens_predicted_total[5m]) / rate(llamacpp:tokens_predicted_seconds_total[5m])` is steadier. Not there: `prompt_cache_disk_skips_total`, since this engine has no such reasons. Names that start with `qwen4:` are this engine's own: `paused`, `vram_used_bytes`, `context_max_tokens`, `steps_total`, `step_seconds_total`, `experts_swapped_total`.
+
+Every reply ends with llama.cpp's `timings` (`cache_n`, `prompt_n`, `prompt_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`, `predicted_per_second`, `draft_n`, `draft_n_accepted`...) plus `queue_ms`, the wait for a free place. With `"timings_per_token": true` every event of a stream carries them. The first token of a reply comes with the end of the prompt, so speeds leave it out.
+
 ## Linux
 
 Needs gcc, make and AMD's HIP runtime with its compiler library (`libamdhip64.so.7`, `libamd_comgr.so.3`; on Arch: `hip-runtime-amd`, `comgr`), and access to `/dev/kfd` and `/dev/dri`. The weights go in the same places.

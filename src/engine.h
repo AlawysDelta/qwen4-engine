@@ -27,11 +27,27 @@ typedef enum { ENG_TOKEN, ENG_STOP, ENG_LENGTH, ENG_CANCELLED, ENG_ERROR } eng_e
 
 typedef struct {
     int    prompt_tokens, cached_tokens, output_tokens, drafted, accepted;
+    int    timed_tokens;    // sampled during decode_s: all but the first token, which comes with the end of the prompt
     double queue_s, prompt_s, decode_s;
 } eng_stats;
 
-// Called on the engine's thread, so it must return quickly. ENG_TOKEN carries a token (stop tokens are not sent).
-// Every other event is the last one for that request; stats is only set then.
+enum { ENG_GUESSES = 11 };  // most guesses in one step
+typedef struct {            // totals since the start, for /metrics
+    uint64_t prompt_tokens, cached_tokens, output_tokens, timed_tokens;     // read, not read because they were saved, written, see eng_stats
+    double   prompt_s, output_s;            // time with a prompt in the works (once for chats read together); sum of the replies' decode_s
+    uint64_t passes, busy, longest;         // runs of the model: writing steps and prompt chunks; chats with a place, summed over them; most tokens in one chat
+    uint64_t preempted, preempted_tokens;   // chats sent back to the queue for lack of chat memory, and what they have to read again
+    uint64_t drafts, drafted, accepted, accepted_at[ENG_GUESSES];           // steps with guesses, guesses, right ones, the same by position
+    uint64_t saves, saved_bytes, loads, loaded_bytes, evicted, stored, stored_bytes;   // chats on the shelf; the last two are what is there now
+    double   save_s, load_s;
+    uint64_t steps, swapped, vram; double step_s;       // writing steps and their time, experts swapped, bytes of VRAM held now
+    int      max_ctx;                       // longest prompt + reply one chat may have
+    double   prompt_rate, output_rate;      // tokens/s since the last eng_measure
+    int      active, waiting, paused;       // chats with a place and without, now
+} eng_metrics;
+
+// Called on the engine's thread, so it must return quickly. ENG_TOKEN carries a token (stop tokens are not sent) and the
+// stats so far. Every other event is the last one for that request, with the final stats.
 typedef void (*eng_cb)(void *user, eng_event ev, int32_t token, const eng_stats *stats);
 
 int  eng_open(const eng_cfg *cfg);                       // 0 = ok, message on stderr otherwise
@@ -42,4 +58,5 @@ int  eng_pause(void);                                    // stop replies, save c
 int  eng_resume(void);
 int  eng_paused(void);
 void eng_status(char *json, int cap);                    // small JSON object for /health
+void eng_measure(eng_metrics *m);                        // any thread, never waits for the GPU; starts a new period for the two rates
 void eng_close(void);

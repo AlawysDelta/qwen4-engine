@@ -25,6 +25,7 @@
 #include <math.h>
 
 enum { SNAPS = 8, IDLE = 128, SHELF = 64, UNITS = 4096, PAGE_TOK = PAGE * BLK, IM_START = 248045, HASH = 1 << 15, MAXGUESS = RUNMAX - 1 };
+_Static_assert((int)MAXGUESS == (int)ENG_GUESSES, "engine.h");
 typedef enum { WAITING, READING, WRITING, DONE } Phase;
 
 typedef struct Chat Chat;
@@ -39,6 +40,7 @@ struct Chat {
     int hashed; uint64_t rng, order;
     eng_sampling s; int32_t stop[16]; eng_cb cb; void *user; eng_stats st; double t_in, t_start, t_write;
     int run, row;                               // this step's tokens and first row
+    int counted, drafts, right_at[MAXGUESS];    // prompt tokens counted as cached or read; steps with guesses; right guesses by position
 };
 typedef struct { int *tok, n, page[MAXPAGES], npages; char *state; uint64_t used; } Snap;
 typedef struct { int *tok, n, npages, unit[MAXPAGES + 32]; uint64_t used; } Kept;      // a chat on the shelf: units of its pages, then of its running state
@@ -52,6 +54,22 @@ static struct { Span span[DECODE_MAX]; Chat *chat[DECODE_MAX]; int n, layer, T; 
 static double tm[10]; static int tn[10]; static double tlast;
 #define TICK(i) do { double t_ = now_s(); tm[i] += t_ - tlast; tn[i]++; tlast = t_; } while (0)
 static double step_ms = 8, read_rate = 4000; static uint64_t total_out, total_in, total_steps, total_drafted, total_accepted;
+
+// ---------------------------------------------------------------- numbers for /metrics
+// This thread counts in mx and shows the others a copy (under the lock). The meaning of each number is llama.cpp's: a reply counts
+// when it ends, prompt tokens when they are read, and only the first time if a chat has to be read again.
+static eng_metrics mx, mx_shown; static uint64_t swaps_before; static int unseen; static double unseen_t0, seen_to;    // prompt tokens on the GPU whose time is not counted yet
+static void show(void) { mx.swapped = swaps_before + model_swapped(); EnterCriticalSection(&lock); mx_shown = mx; LeaveCriticalSection(&lock); }
+static void set_phase(Chat *c, Phase p) { EnterCriticalSection(&lock); c->phase = p; LeaveCriticalSection(&lock); }     // eng_status and eng_measure look at it
+static int first_time(Chat *c, int upto) { int e = upto < c->prompt ? upto : c->prompt, k = e - c->counted; if (k <= 0) return 0; c->counted = e; return k; }
+static void read_queued(double t0, int n) { if (n && !unseen) unseen_t0 = t0; unseen += n; }
+static void read_done(void) {                   // right after gpu_sync()
+    if (!unseen) return;
+    double t = now_s(), from = rd.n && rd.t0 < unseen_t0 ? rd.t0 : unseen_t0; if (from < seen_to) from = seen_to;      // no moment counts twice
+    mx.prompt_tokens += unseen; mx.prompt_s += t - from; seen_to = t; unseen = 0;
+}
+static void longest(Chat *c) { if (c->pos > (int)mx.longest) mx.longest = c->pos; }
+static void pass_done(void) { mx.passes++; for (int i = 0; i < SLOTS; i++) if (slots[i]) { mx.busy++; longest(slots[i]); } show(); }
 
 // ---------------------------------------------------------------- memory of chats
 // Chats that lose their place on the card go to the shelf, one file cut into units of a page. It is marked temporary, so
@@ -91,14 +109,19 @@ static Kept *kept_oldest(void) { Kept *o = NULL; for (Kept *k = shelf; k < shelf
 static int unit_new(void) {
     for (;;) {
         for (int i = 0; i < units_total; i++) if (!unit_refs[i]) { unit_refs[i] = 1; return i; }
-        Kept *o = kept_oldest(); if (!o) return -1; kept_drop(o, o->npages + state_units());
+        Kept *o = kept_oldest(); if (!o) return -1; kept_drop(o, o->npages + state_units()); mx.evicted++;
     }
+}
+static void shelf_size(void) {
+    mx.stored = mx.stored_bytes = 0; for (int i = 0; i < SHELF; i++) mx.stored += shelf[i].n > 0;
+    for (int i = 0; i < units_total; i++) if (unit_refs[i]) mx.stored_bytes += model_page_bytes();
 }
 static void shelve(Snap *s) {
     if (!units_total) return;
     for (Kept *k = shelf; k < shelf + SHELF; k++) if (k->n == s->n && !memcmp(k->tok, s->tok, s->n * 4)) { k->used = s->used; return; }
     Kept *k = NULL; for (int i = 0; i < SHELF; i++) if (!shelf[i].n) { k = &shelf[i]; break; }
-    if (!k) { k = kept_oldest(); kept_drop(k, k->npages + state_units()); }
+    if (!k) { k = kept_oldest(); kept_drop(k, k->npages + state_units()); mx.evicted++; }
+    double t0 = now_s(); uint64_t wrote = 0;
     size_t pb = model_page_bytes(), sb = model_state_bytes(); int done = 0, all = s->npages + state_units(), ok = 1; gpu_sync();
     for (; ok && done < all; done++) {
         int i = done - s->npages, whole = i < 0 && (done + 1) * PAGE_TOK <= s->n, u = whole ? page_unit[s->page[done]] : -1;
@@ -107,9 +130,11 @@ static void shelve(Snap *s) {
         k->unit[done] = u;
         if (i < 0) { model_save_page(s->page[done], xfer); gpu_sync(); ok = shelf_io(u, xfer, pb, 1); if (ok && whole) page_unit[s->page[done]] = u; }
         else ok = shelf_io(u, s->state + i * pb, sb - i * pb < pb ? sb - i * pb : pb, 1);
+        wrote += i < 0 || sb - i * pb >= pb ? pb : sb - i * pb;
     }
-    if (!ok || done < all) { for (int i = 0; i < done; i++) unit_drop(k->unit[i]); return; }     // the disk or the shelf is full: the chat will be read again
+    if (!ok || done < all) { for (int i = 0; i < done; i++) unit_drop(k->unit[i]); shelf_size(); return; }     // the disk or the shelf is full: the chat will be read again
     k->tok = malloc(s->n * 4); memcpy(k->tok, s->tok, s->n * 4); k->n = s->n; k->npages = s->npages; k->used = s->used;
+    mx.saves++; mx.saved_bytes += wrote; mx.save_s += now_s() - t0; shelf_size();
 }
 
 static void page_drop(int p) { if (!--page_refs[p]) model_free_page(p); }
@@ -135,7 +160,7 @@ static Snap *snap_slot(void) { for (int i = 0; i < SNAPS; i++) if (!snaps[i].n) 
 static Snap *unshelve(Kept *k) {                // back onto the card; the copy on the shelf stays, so leaving again is free
     size_t pb = model_page_bytes(), sb = model_state_bytes(); int n = k->n, np = k->npages, units = np + state_units(), ok = 1, got = 0, unit[MAXPAGES + 32];
     memcpy(unit, k->unit, units * 4); for (int i = 0; i < units; i++) unit_refs[unit[i]]++;     // making room may push this entry out
-    int *tok = malloc(n * 4); memcpy(tok, k->tok, n * 4); k->used = ++tick;
+    int *tok = malloc(n * 4); memcpy(tok, k->tok, n * 4); k->used = ++tick; double t0 = now_s();
     Snap *s = snap_slot(); gpu_sync();
     for (; ok && got < np; got++) {
         int p = page_new(); if (p < 0) break;
@@ -144,7 +169,7 @@ static Snap *unshelve(Kept *k) {                // back onto the card; the copy 
     for (int i = 0; ok && got == np && i < units - np; i++) ok = shelf_io(unit[np + i], s->state + i * pb, sb - i * pb < pb ? sb - i * pb : pb, 0);
     for (int i = 0; i < units; i++) unit_drop(unit[i]);
     s->npages = got; s->tok = tok; if (!ok || got < np) { snap_free(s); return NULL; }
-    s->n = n; s->used = ++tick; return s;
+    s->n = n; s->used = ++tick; mx.loads++; mx.loaded_bytes += np * pb + sb; mx.load_s += now_s() - t0; return s;
 }
 static void chat_release(Chat *c) {
     for (int i = 0; i < c->npages; i++) page_drop(c->page[i]);
@@ -176,17 +201,21 @@ static void chat_restore(Chat *c) {             // start from the longest saved 
 
 // ---------------------------------------------------------------- requests
 static void finish(Chat *c, eng_event ev) {
-    double t = now_s();
+    double t = now_s(); if (unseen) { gpu_sync(); read_done(); } longest(c);
     if (c->slot >= 0) { if (c->phase == WRITING && ev != ENG_ERROR) snap_take(c, c->base); chat_release(c); }
     c->st.output_tokens = c->n - c->prompt; c->st.prompt_tokens = c->prompt;
-    if (c->t_write) c->st.decode_s = t - c->t_write;
-    c->phase = DONE; c->cb(c->user, ev, 0, &c->st);
+    if (c->t_write) {
+        int n = c->st.output_tokens; c->st.decode_s = t - c->t_write; c->st.timed_tokens = n && ev != ENG_STOP ? n - 1 : n;     // the stop token took its time too
+        mx.output_tokens += n; mx.timed_tokens += c->st.timed_tokens; mx.output_s += c->st.decode_s;
+        mx.drafts += c->drafts; mx.drafted += c->st.drafted; mx.accepted += c->st.accepted; for (int i = 0; i < MAXGUESS; i++) mx.accepted_at[i] += c->right_at[i];
+    }
+    show(); set_phase(c, DONE); c->cb(c->user, ev, 0, &c->st);
 }
 static void push(Chat *c, int t) {
     if (c->n + 32 > c->cap) { c->cap = c->cap * 2 + 1024; c->tok = realloc(c->tok, c->cap * 4); }
     c->tok[c->n++] = t;
 }
-static void preempt(Chat *c) { chat_release(c); c->phase = WAITING; c->pos = c->base = c->guess = 0; }     // back to the queue; it re-reads its text later
+static void preempt(Chat *c) { mx.preempted++; mx.preempted_tokens += c->pos; longest(c); chat_release(c); set_phase(c, WAITING); c->pos = c->base = c->guess = 0; }     // back to the queue; it re-reads its text later
 static int room(Chat *c, int upto) {            // pages for tokens [0, upto); 0: this chat lost its place or ended
     while (c->npages * PAGE_TOK < upto) {
         int p = page_new();
@@ -261,7 +290,9 @@ static int step(void) {
     double t0 = now_s(); int alone = !rd.n; tlast = t0;
     lane_begin(writer, s, n); TICK(1); lane_layers(writer, 0, LAYERS); lane_head(writer, 0, T); TICK(2); gpu_sync(); TICK(3); tm[9] += T; tn[9]++;
     if (alone) step_ms += 0.1 * ((now_s() - t0) * 1e3 - step_ms);
-    total_steps++;
+    total_steps++; mx.steps++; mx.step_s += tlast - t0; double t1 = tlast;
+    int fresh = 0; for (int i = 0; i < n; i++) if (in[i]->phase == READING) fresh += first_time(in[i], in[i]->pos + in[i]->run);
+    read_queued(t0, fresh); read_done(); pass_done();
 
     uint32_t from[DECODE_MAX]; Span d[SLOTS]; Chat *dc[SLOTS]; int nd = 0, rows = 0;
     for (int i = 0; i < n; i++) {
@@ -269,7 +300,7 @@ static int step(void) {
         if (c->phase == READING) {
             used = c->run; c->base = c->pos += used;
             if (c->pos < c->n) { d[nd] = (Span){c->slot, first, used, 0, 0, c->tok}; dc[nd++] = c; for (int k = 0; k < used; k++) from[rows++] = c->row + k; continue; }
-            c->phase = WRITING; c->t_write = now_s(); c->st.prompt_s = c->t_write - c->t_start;
+            set_phase(c, WRITING); if (!c->t_write) { c->t_write = now_s(); c->st.prompt_s = c->t_write - c->t_start; c->st.prompt_tokens = c->prompt; }     // not again after a preemption
         } else c->base = c->run == 1 ? c->pos + 1 : c->pos;
         int r = first == c->pos ? 0 : c->run - 1;           // the first row to sample from
         int guesses[RUNMAX]; for (int k = 0; k < g; k++) guesses[k] = c->tok[c->n + k];
@@ -278,13 +309,16 @@ static int step(void) {
             int t = sample(c, id, v);
             for (int j = 0; j < c->s.n_stop; j++) if (c->stop[j] == t) end = ENG_STOP;
             if (end == ENG_STOP) { used = r + 1; break; }
-            push(c, t); used = r + 1; total_out++; c->cb(c->user, ENG_TOKEN, t, NULL);
+            push(c, t); used = r + 1; total_out++;
+            c->st.output_tokens = c->n - c->prompt; c->st.timed_tokens = c->st.output_tokens - 1; c->st.decode_s = t1 > c->t_write ? t1 - c->t_write : 0;
+            c->cb(c->user, ENG_TOKEN, t, &c->st);
             if ((c->s.max_tokens > 0 && c->n - c->prompt >= c->s.max_tokens) || c->n >= c->limit) { end = ENG_LENGTH; break; }
             if (k >= g || guesses[k] != t) break;
         }
         c->pos = first + used;
         if (g) {
             int ok = used - 1; c->st.drafted += g; c->st.accepted += ok; total_drafted += g; total_accepted += ok;
+            c->drafts++; for (int k = 0; k < ok; k++) c->right_at[k]++;
             if (c->copied) c->copy_len = ok == g ? (c->copy_len * 2 > MAXGUESS ? MAXGUESS : c->copy_len * 2) : ok < 2 ? 2 : ok;
         }
         c->guess = 0;
@@ -349,12 +383,14 @@ static void read_slice(int writers) {
     int to = rd.layer + k < LAYERS ? rd.layer + k : LAYERS; lane_layers(reader, rd.layer, to); rd.layer = to;
     if (to < LAYERS) { gpu_flush(); return; }
     if (cfg.draft) mtp_begin(reader, reader, NULL, rd.span, rd.n);
+    int fresh = 0;
     for (int i = 0; i < rd.n; i++) {
-        Chat *c = rd.chat[i]; c->pos = c->base = rd.span[i].pos + rd.span[i].n; total_in += rd.span[i].n;
+        Chat *c = rd.chat[i]; c->pos = c->base = rd.span[i].pos + rd.span[i].n; total_in += rd.span[i].n; fresh += first_time(c, c->pos);
         if (c->pos == c->mark[0] || c->pos == c->mark[1]) snap_take(c, c->pos);
     }
-    if (!writers) { gpu_sync(); if (rd.T > 512) read_rate += 0.3 * (rd.T / (now_s() - rd.t0) - read_rate); } else gpu_flush();
-    rd.n = 0;
+    read_queued(rd.t0, fresh);
+    if (!writers) { gpu_sync(); read_done(); if (rd.T > 512) read_rate += 0.3 * (rd.T / (now_s() - rd.t0) - read_rate); } else gpu_flush();
+    pass_done(); rd.n = 0;
 }
 
 // ---------------------------------------------------------------- the engine's thread
@@ -363,6 +399,7 @@ static void load(void) {
     for (int i = 0; i < SNAPS; i++) { void *d; snaps[i].state = gpu_host_alloc(model_state_bytes(), &d); if (!snaps[i].state) die("the system refused to lock RAM for saved chats"); }
     void *d; xfer = gpu_host_alloc(model_page_bytes(), &d); if (!xfer) die("the system refused to lock RAM for moving chats");
     if (cfg.verbose) fprintf(stderr, "ready: %.2f GiB of VRAM, %d tokens of chat memory\n", model_vram() / 1073741824., pages_total * PAGE_TOK);
+    mx.vram = model_vram(); mx.max_ctx = eng_max_ctx(); show();
 }
 static void shelf_open(void) {                  // the list is only on disk while the engine is not running, so a crash can never leave a wrong one
     uint64_t room, old; if (!shelf_file_open(&room, &old)) return;
@@ -400,8 +437,8 @@ static void admit(void) {                       // waiting chats take free place
         int need = (c->n + PAGE_TOK - 1) / PAGE_TOK + 1, have = 0, busy = 0;
         for (int i = 0; i < SLOTS; i++) if (slots[i]) { busy++; int left = (slots[i]->phase == READING ? (slots[i]->n + PAGE_TOK - 1) / PAGE_TOK + 1 : slots[i]->npages); have += left; }
         if (busy && have + need > pages_total) return;      // wait until the others leave enough memory
-        slots[slot] = c; c->slot = slot; c->phase = READING; if (!c->t_start) { c->t_start = now_s(); c->st.queue_s = c->t_start - c->t_in; }
-        chat_restore(c); if (!c->st.cached_tokens) c->st.cached_tokens = c->pos;
+        slots[slot] = c; c->slot = slot; set_phase(c, READING); if (!c->t_start) { c->t_start = now_s(); c->st.queue_s = c->t_start - c->t_in; }
+        chat_restore(c); int saved = first_time(c, c->pos); c->st.cached_tokens += saved; mx.cached_tokens += saved;
         // save on the way: after the first message (shared by chats with the same system prompt) and before the reply
         c->mark[0] = c->mark[1] = 0;
         for (int i = c->n - 1; i > c->pos; i--) if (c->tok[i] == IM_START) { c->mark[1] = i; break; }
@@ -409,7 +446,7 @@ static void admit(void) {                       // waiting chats take free place
     }
 }
 static unsigned __stdcall engine_main(void *arg) {
-    (void)arg; load(); shelf_open();
+    (void)arg; load(); shelf_open(); shelf_size(); show();
     EnterCriticalSection(&lock); open_state = 1; WakeAllConditionVariable(&changed); LeaveCriticalSection(&lock);
     for (;;) {
         EnterCriticalSection(&lock);
@@ -422,12 +459,12 @@ static unsigned __stdcall engine_main(void *arg) {
                 Chat *c; EnterCriticalSection(&lock); for (c = chats; c && c->phase == DONE; c = c->next) { } LeaveCriticalSection(&lock);
                 if (!c) break; finish(c, ENG_CANCELLED);
             }
-            tprint(); if (!paused) { shelve_all(); model_heat_save(mcfg.heat); model_unload(); }
+            tprint(); if (!paused) { shelve_all(); model_heat_save(mcfg.heat); model_unload(); mx.vram = 0; show(); }
             EnterCriticalSection(&lock); paused = 1; if (stop) open_state = 0; WakeAllConditionVariable(&changed); LeaveCriticalSection(&lock);
             if (stop) return 0;
             continue;
         }
-        if (paused) { load(); remove(SHELF_LIST); EnterCriticalSection(&lock); paused = 0; WakeAllConditionVariable(&changed); LeaveCriticalSection(&lock); continue; }
+        if (paused) { swaps_before += model_swapped(); load(); remove(SHELF_LIST); EnterCriticalSection(&lock); paused = 0; WakeAllConditionVariable(&changed); LeaveCriticalSection(&lock); continue; }
         for (int i = 0; i < SLOTS; i++) {
             Chat *c = slots[i]; if (!c || !c->cancel) continue;
             int reading = 0; for (int k = 0; k < rd.n; k++) reading |= rd.chat[k] == c;
@@ -485,6 +522,14 @@ void eng_status(char *j, int cap) {
     int w = 0, a = 0; EnterCriticalSection(&lock); for (Chat *c = chats; c; c = c->next) { w += c->phase == WAITING; a += c->phase == READING || c->phase == WRITING; } LeaveCriticalSection(&lock);
     snprintf(j, cap, "{\"paused\":%s,\"active\":%d,\"waiting\":%d,\"max_context\":%d,\"vram_gib\":%.2f,\"prompt_tokens\":%llu,\"output_tokens\":%llu,\"steps\":%llu,\"guesses\":%llu,\"guesses_right\":%llu,\"step_ms\":%.2f,\"experts_swapped\":%llu}",
              eng_paused() ? "true" : "false", a, w, eng_max_ctx(), paused ? 0.0 : model_vram() / 1073741824., (unsigned long long)total_in, (unsigned long long)total_out, (unsigned long long)total_steps, (unsigned long long)total_drafted, (unsigned long long)total_accepted, step_ms, (unsigned long long)model_swapped());
+}
+void eng_measure(eng_metrics *m) {
+    static eng_metrics last;                    // as of the call before: the rates are for the time between two calls, as in llama.cpp
+    EnterCriticalSection(&lock); *m = mx_shown; m->active = m->waiting = 0; m->paused = paused || want_pause;
+    for (Chat *c = chats; c; c = c->next) { m->waiting += c->phase == WAITING; m->active += c->phase == READING || c->phase == WRITING; }
+    double r = m->prompt_s - last.prompt_s, w = m->output_s - last.output_s;
+    m->prompt_rate = r > 0 ? (m->prompt_tokens - last.prompt_tokens) / r : 0; m->output_rate = w > 0 ? (m->timed_tokens - last.timed_tokens) / w : 0;
+    last = *m; LeaveCriticalSection(&lock);
 }
 void eng_close(void) {
     EnterCriticalSection(&lock); closing = 1; WakeAllConditionVariable(&wake); LeaveCriticalSection(&lock);
