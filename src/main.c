@@ -1,0 +1,29 @@
+// qwen4 [--port N] [--ctx TOKENS] [--vram GIB] [--draft N] [--shelf GIB] [--model FILE] [--ngram FILE]
+#include "engine.h"
+#include "server.h"
+#include "tok.h"
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static BOOL WINAPI on_close(DWORD type) { (void)type; eng_close(); ExitProcess(0); }
+
+int main(int argc, char **argv) {
+    eng_cfg c = {"models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+                 "models/Qwen4-35B-A3B-ngram-Q8_0.gguf", "src/kernels.hip", 262144, 0, 4, 1, 10};      // 0: as much of the card as is free
+    int port = 9932;
+    for (int i = 1; i < argc; i += 2) {
+        const char *k = argv[i], *v = i + 1 < argc ? argv[i + 1] : "";
+        if (!strcmp(k, "--port")) port = atoi(v); else if (!strcmp(k, "--ctx")) c.ctx_pool = atoi(v); else if (!strcmp(k, "--vram")) c.vram_gib = (float)atof(v);
+        else if (!strcmp(k, "--shelf")) c.shelf_gib = (float)atof(v); else if (!strcmp(k, "--draft")) c.draft = atoi(v); else if (!strcmp(k, "--model")) c.model = v; else if (!strcmp(k, "--ngram")) c.ngram = v;
+        else { fprintf(stderr, "unknown option %s\n", k); return 2; }
+    }
+    char dir[MAX_PATH]; GetModuleFileNameA(NULL, dir, MAX_PATH);           // the project folder is the parent of build
+    for (int i = 0; i < 2; i++) { char *s = strrchr(dir, '\\'); if (s) *s = 0; }
+    SetCurrentDirectoryA(dir);
+    if (tok_open(c.model) || eng_open(&c)) return 1;
+    SetConsoleCtrlHandler(on_close, TRUE);
+    fprintf(stderr, "serving on http://127.0.0.1:%d/v1\n", port);
+    int r = server_run("127.0.0.1", port, "qwen4-35b-a3b"); eng_close(); return r;
+}
