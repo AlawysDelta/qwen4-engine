@@ -40,9 +40,9 @@ To try it, in PowerShell:
 
     Invoke-RestMethod http://127.0.0.1:9932/v1/chat/completions -Method Post -ContentType application/json -Body '{"messages":[{"role":"user","content":"Hello!"}]}' | ForEach-Object { $_.choices[0].message.content }
 
-There is no password on the API; it listens on this PC only. Files elsewhere: `.\start.cmd --model FILE --ngram FILE`. The first runs are slower, until the engine has learned which experts your chats use. If the start hangs, close the window and start again: once here, the graphics driver reset itself during a start, for a reason not found yet.
+By default there is no password on the API and it listens on this PC only. Files elsewhere: `.\start.cmd --model FILE --ngram FILE`. The first runs are slower, until the engine has learned which experts your chats use. If the start hangs, close the window and start again: once here, the graphics driver reset itself during a start, for a reason not found yet.
 
-Options: `--port 9932 --ctx 262144 --vram GIB --draft 4 --shelf 10 --model FILE --ngram FILE`. Without `--vram` the engine takes what other programs leave free on the card. `--ctx` is the most tokens all chats together may keep on the card (they only take the room they use), `--shelf` the most disk space (GiB) for chats that no longer fit there.
+Options: `--host 127.0.0.1 --port 9932 --ctx 262144 --vram GIB --draft 4 --shelf 10 --model FILE --ngram FILE`. Without `--vram` the engine takes what other programs leave free on the card. `--ctx` is the most tokens all chats together may keep on the card (they only take the room they use), `--shelf` the most disk space (GiB) for chats that no longer fit there.
 
 ## Linux
 
@@ -54,6 +54,15 @@ Needs gcc, make and AMD's HIP runtime with its compiler library (`libamdhip64.so
 What the program needs from the system is in `src/os.h` and `src/os_linux.c`. The limits for VRAM and locked RAM were measured on Windows and are not adjusted yet. `build/shelf.bin` is a normal file here, so stored chats are written to the SSD.
 
 Run on 22 December 2026 with a Ryzen 7 9700X, Arch Linux, kernel 7.3.9 and ROCm 10.2, `--vram 10.6`, second round (after `heat.bin` had learned from the same prompts): 225 tokens/s for one chat, 324 and 408 together for 2 and 4, reading 20,000 / 208,000 tokens at 4,530 / 4,098 tokens/s. The first round, with an empty `heat.bin`, gave 192, 250 and 291.
+
+### Container
+
+    podman build -t qwen4-engine .
+    podman run -d --name qwen4 --device /dev/kfd --device /dev/dri -e QWEN4_API_KEY=... -p 127.0.0.1:9932:9932 -v ./models:/app/models:ro -v qwen4-state:/app/build qwen4-engine
+
+The image (about 240 MB) has the engine and the HIP libraries, no shell, and runs as user 1000, also with a read-only root and no capabilities. HIP finds no card unless it can open the render nodes of all AMD graphics in the PC, the processor's own included. `/app/build` keeps `heat.bin`, the compiled kernels and the stored chats, so give it a volume.
+
+`--host ADDRESS` lets other computers in, only with a key in `QWEN4_API_KEY`: every request except `/health` and `/ready` must then carry `Authorization: Bearer KEY`. `/ready` answers 503 while paused, `/health` always 200.
 
 ## How it works
 

@@ -4,6 +4,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -38,7 +39,8 @@ typedef int SOCKET;
 
 enum { MAX_HEADERS = 64 << 10, MAX_BODY = 64 << 20, MAX_CONNECTIONS = 64, MAX_STOPS = 8, KEEP_ALIVE_MS = 10000 };
 
-static const char    *alias;
+static const char    *alias, *address, *api_key;     // api_key: NULL = none asked for
+static struct sockaddr_in addr;
 static volatile LONG  connections;
 
 // ---- HTTP ----
@@ -71,7 +73,7 @@ static void send_all(conn *c, const char *s, size_t n) {
 }
 
 static void reply(conn *c, int status, const char *json_text, size_t n) {
-    const char *name = status == 200 ? "OK" : status == 400 ? "Bad Request" : status == 404 ? "Not Found" :
+    const char *name = status == 200 ? "OK" : status == 400 ? "Bad Request" : status == 401 ? "Unauthorized" : status == 404 ? "Not Found" :
                        status == 405 ? "Method Not Allowed" : status == 411 ? "Length Required" :
                        status == 413 ? "Content Too Large" : status == 503 ? "Service Unavailable" : "Internal Server Error";
     char head[256];
@@ -89,7 +91,7 @@ static void add_error(sbuf *b, int status, const char *message, const char *type
 
 static void reply_error(conn *c, int status, const char *message) {
     sbuf b = {0};
-    add_error(&b, status, message, status < 500 ? "invalid_request_error" : status == 503 ? "unavailable_error" : "server_error");
+    add_error(&b, status, message, status == 401 ? "authentication_error" : status < 500 ? "invalid_request_error" : status == 503 ? "unavailable_error" : "server_error");
     reply(c, status, b.p, b.n);
     sb_free(&b);
 }
@@ -116,6 +118,18 @@ static const char *header(const char *head, const char *name) {
     return NULL;
 }
 
+// Whether the request may go on: it carries the key, there is none, or it only asks for the state of the server.
+static int allowed(const conn *c) {
+    const char *given = header(c->in.p, "authorization");
+    if (!api_key || !strcmp(c->path, "/health") || !strcmp(c->path, "/ready")) return 1;
+    if (!given || _strnicmp(given, "bearer ", 7)) return 0;
+    given += 7;
+    size_t n = strcspn(given, "\r\n"), want = strlen(api_key);
+    unsigned char differ = n != want;
+    for (size_t i = 0; i < n; i++) differ |= given[i] ^ api_key[i % want];      // the same time wherever the first difference is
+    return !differ;
+}
+
 // Reads one request. 1 = ok, 0 = the connection is over (an error was answered if there was one).
 static int read_request(conn *c) {
     const char *end;
@@ -130,6 +144,7 @@ static int read_request(conn *c) {
         return 0;
     }
     c->path[strcspn(c->path, "?")] = 0;
+    if (!allowed(c)) { reply_error(c, 401, "Invalid API Key"); return 0; }     // before the body, which may be large
     const char *length = header(c->in.p, "content-length"), *conn_header = header(c->in.p, "connection");
     const char *expect = header(c->in.p, "expect");
     unsigned long long n = length ? strtoull(length, NULL, 10) : 0;
@@ -566,6 +581,9 @@ static void handle(conn *c) {
     if (PATH("/health") && get) {
         eng_status(text, sizeof text);
         reply(c, 200, text, strlen(text));
+    } else if (PATH("/ready") && get) {      // for a load balancer: /health also answers 200 while paused
+        if (eng_paused()) reply_error(c, 503, paused_message);
+        else reply(c, 200, "{\"ready\":true}", 14);
     } else if ((PATH("/v1/models") || PATH("/models")) && get) {
         sbuf b = {0};
         sb_puts(&b, "{\"object\":\"list\",\"data\":[{\"id\":");
@@ -583,7 +601,7 @@ static void handle(conn *c) {
             snprintf(text, sizeof text, "{\"paused\":%s}", eng_paused() ? "true" : "false");
             reply(c, 200, text, strlen(text));
         }
-    } else if (PATH("/health") || PATH("/v1/models") || PATH("/models") || PATH("/v1/chat/completions") || PATH("/v1/completions") ||
+    } else if (PATH("/health") || PATH("/ready") || PATH("/v1/models") || PATH("/models") || PATH("/v1/chat/completions") || PATH("/v1/completions") ||
                PATH("/pause") || PATH("/resume")) reply_error(c, 405, "wrong method for this path");
     else reply_error(c, 404, "no such path");
     #undef PATH
@@ -609,15 +627,25 @@ static unsigned __stdcall serve(void *arg) {
     return 0;
 }
 
-int server_run(const char *host, int port, const char *model_alias) {
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
-    int yes = 1;
+int server_setup(const char *host, int port, const char *model_alias, const char *key) {
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
     alias = model_alias;
-    if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost")) {
-        fprintf(stderr, "server: only 127.0.0.1 is allowed, not %s\n", host);
+    address = host;
+    api_key = key && *key ? key : NULL;
+    if (inet_pton(AF_INET, strcmp(host, "localhost") ? host : "127.0.0.1", &addr.sin_addr) != 1) {
+        fprintf(stderr, "server: %s is not an IPv4 address\n", host);
         return 1;
     }
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (ntohl(addr.sin_addr.s_addr) >> 24 != 127 && !api_key) {
+        fprintf(stderr, "server: listening on %s needs a key in QWEN4_API_KEY\n", host);
+        return 1;
+    }
+    return 0;
+}
+
+int server_run(void) {
+    int yes = 1, port = ntohs(addr.sin_port);
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 1;
@@ -629,11 +657,11 @@ int server_run(const char *host, int port, const char *model_alias) {
     SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
     setsockopt(listener, SOL_SOCKET, alone, (const char *)&yes, sizeof yes);
     if (bind(listener, (struct sockaddr *)&addr, sizeof addr) || listen(listener, SOMAXCONN)) {
-        fprintf(stderr, "server: cannot listen on 127.0.0.1:%d (error %d)\n", port, WSAGetLastError());
+        fprintf(stderr, "server: cannot listen on %s:%d (error %d)\n", address, port, WSAGetLastError());
         closesocket(listener);
         return 1;
     }
-    fprintf(stderr, "server: http://127.0.0.1:%d/v1\n", port);
+    fprintf(stderr, "server: http://%s:%d/v1%s\n", address, port, api_key ? ", with an API key" : "");
     for (;;) {
         SOCKET s = accept(listener, NULL, NULL);
         if (s == INVALID_SOCKET) { Sleep(10); continue; }
