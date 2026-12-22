@@ -52,7 +52,9 @@ Every reply ends with llama.cpp's `timings` (`cache_n`, `prompt_n`, `prompt_ms`,
 
 ## Linux
 
-Needs gcc, make and AMD's HIP runtime with its compiler library (`libamdhip64.so.7`, `libamd_comgr.so.3`; on Arch: `hip-runtime-amd`, `comgr`), and access to `/dev/kfd` and `/dev/dri`. The weights go in the same places.
+The [container](#container) is the way that does not depend on the distribution: the PC only gives a kernel with the `amdgpu` driver.
+
+Without it: gcc, make and AMD's HIP runtime with its compiler library (`libamdhip64.so.7`, `libamd_comgr.so.3`), and access to `/dev/kfd` and `/dev/dri`, which on Debian and Ubuntu means being in the `render` group. On Arch the packages are `hip-runtime-amd` and `comgr`; elsewhere `amdrocm-runtime10.2` from [AMD's repository](https://rocm.docs.amd.com/en/docs-10.2.0/install/rocm.html), with `LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib` if the libraries are not found. The weights go in the same places.
 
     make                          makes build/qwen4
     ./start.sh                    same options as start.cmd; Ctrl+C or SIGTERM saves the chats and stops
@@ -66,7 +68,7 @@ Run on 22 December 2026 with a Ryzen 7 9700X, Arch Linux, kernel 7.3.9 and ROCm 
     podman build -t qwen4-engine .
     podman run -d --name qwen4 --device /dev/kfd --device /dev/dri -e QWEN4_API_KEY=... -p 127.0.0.1:9932:9932 -v ./models:/app/models:ro -v qwen4-state:/app/build qwen4-engine
 
-The image (about 240 MB) has the engine and the HIP libraries, no shell, and runs as user 1000, also with a read-only root and no capabilities. HIP finds no card unless it can open the render nodes of all AMD graphics in the PC, the processor's own included. `/app/build` keeps `heat.bin`, the compiled kernels and the stored chats, so give it a volume.
+The image (about 215 MB) is Debian 13 with only the C and C++ libraries, the engine and AMD's own HIP packages: no shell, user 1000, also with a read-only root and no capabilities. Where the render nodes belong to the `render` group (Debian, Ubuntu), be in that group and add `--group-add keep-groups` to `podman run`. HIP finds no card unless it can open the render nodes of all AMD graphics in the PC, the processor's own included. `/app/build` keeps `heat.bin`, the compiled kernels and the stored chats, so give it a volume.
 
 `--host ADDRESS` lets other computers in, only with a key in `QWEN4_API_KEY`: every request except `/health` and `/ready` must then carry `Authorization: Bearer KEY`. `/ready` answers 503 while paused, `/health` always 200.
 
