@@ -11,8 +11,14 @@
 #include "engine.h"
 #include "model.h"
 #include "gpu.h"
-#include <windows.h>
-#include <process.h>
+#include "os.h"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,12 +58,33 @@ static double step_ms = 8, read_rate = 4000; static uint64_t total_out, total_in
 // Windows keeps it in whatever RAM is free and only writes it to the SSD when that RAM is needed for something else.
 #define SHELF_FILE "build/shelf.bin"
 #define SHELF_LIST "build/shelf.idx"
-static Kept shelf[SHELF]; static HANDLE shelf_file; static int unit_refs[UNITS], units_total, page_unit[4096]; static char *xfer;   // page_unit: where a full page is already on the shelf, or -1
+static Kept shelf[SHELF]; static int unit_refs[UNITS], units_total, page_unit[4096]; static char *xfer;   // page_unit: where a full page is already on the shelf, or -1
 static int state_units(void) { return (int)((model_state_bytes() + model_page_bytes() - 1) / model_page_bytes()); }
+#ifndef _WIN32
+static int shelf_file = -1;
+static int shelf_io(int unit, void *p, size_t n, int write) {
+    off_t at = (off_t)unit * model_page_bytes();
+    for (char *c = p; n;) { ssize_t k = write ? pwrite(shelf_file, c, n, at) : pread(shelf_file, c, n, at); if (k <= 0) return 0; c += k; at += k; n -= k; }
+    return 1;
+}
+static int shelf_file_open(uint64_t *room, uint64_t *old) {       // room: free bytes on the disk; old: bytes the file has already
+    struct statvfs v; struct stat s; if (statvfs("build", &v)) return 0;
+    shelf_file = open(SHELF_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0600); if (shelf_file < 0) return 0;
+    if (flock(shelf_file, LOCK_EX | LOCK_NB) || fstat(shelf_file, &s)) { close(shelf_file); shelf_file = -1; return 0; }      // another engine uses it
+    *room = (uint64_t)v.f_bavail * v.f_frsize; *old = s.st_blocks * 512ull; return 1;
+}
+#else
+static HANDLE shelf_file;
 static int shelf_io(int unit, void *p, size_t n, int write) {
     OVERLAPPED o = {0}; uint64_t at = (uint64_t)unit * model_page_bytes(); o.Offset = (DWORD)at; o.OffsetHigh = (DWORD)(at >> 32); DWORD k = 0;
     return (write ? WriteFile(shelf_file, p, (DWORD)n, &k, &o) : ReadFile(shelf_file, p, (DWORD)n, &k, &o)) && k == n;
 }
+static int shelf_file_open(uint64_t *room, uint64_t *old) {       // room: free bytes on the disk; old: bytes the file has already
+    ULARGE_INTEGER r; if (!GetDiskFreeSpaceExA("build", &r, NULL, NULL)) return 0;
+    LARGE_INTEGER o = {0}; shelf_file = CreateFileA(SHELF_FILE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL); if (shelf_file == INVALID_HANDLE_VALUE) return 0;
+    GetFileSizeEx(shelf_file, &o); *room = r.QuadPart; *old = o.QuadPart; return 1;
+}
+#endif
 static void unit_drop(int u) { if (!--unit_refs[u]) for (int p = 0; p < pages_total; p++) if (page_unit[p] == u) page_unit[p] = -1; }
 static void kept_drop(Kept *k, int units) { for (int i = 0; i < units; i++) unit_drop(k->unit[i]); free(k->tok); k->tok = NULL; k->n = 0; }
 static Kept *kept_oldest(void) { Kept *o = NULL; for (Kept *k = shelf; k < shelf + SHELF; k++) if (k->n && (!o || k->used < o->used)) o = k; return o; }
@@ -333,15 +360,14 @@ static void read_slice(int writers) {
 // ---------------------------------------------------------------- the engine's thread
 static void load(void) {
     model_load(&mcfg); pages_total = model_pages(); writer = lane_new(DECODE_MAX); drafter = lane_new(DECODE_MAX); reader = lane_new(PREFILL_MAX);
-    for (int i = 0; i < SNAPS; i++) { void *d; snaps[i].state = gpu_host_alloc(model_state_bytes(), &d); if (!snaps[i].state) die("Windows refused to lock RAM for saved chats"); }
-    void *d; xfer = gpu_host_alloc(model_page_bytes(), &d); if (!xfer) die("Windows refused to lock RAM for moving chats");
+    for (int i = 0; i < SNAPS; i++) { void *d; snaps[i].state = gpu_host_alloc(model_state_bytes(), &d); if (!snaps[i].state) die("the system refused to lock RAM for saved chats"); }
+    void *d; xfer = gpu_host_alloc(model_page_bytes(), &d); if (!xfer) die("the system refused to lock RAM for moving chats");
     if (cfg.verbose) fprintf(stderr, "ready: %.2f GiB of VRAM, %d tokens of chat memory\n", model_vram() / 1073741824., pages_total * PAGE_TOK);
 }
 static void shelf_open(void) {                  // the list is only on disk while the engine is not running, so a crash can never leave a wrong one
-    ULARGE_INTEGER room; if (!GetDiskFreeSpaceExA("build", &room, NULL, NULL)) return;
+    uint64_t room, old; if (!shelf_file_open(&room, &old)) return;
     size_t pb = model_page_bytes(), sb = model_state_bytes(); for (int i = 0; i < 4096; i++) page_unit[i] = -1;
-    LARGE_INTEGER old = {0}; shelf_file = CreateFileA(SHELF_FILE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL); if (shelf_file == INVALID_HANDLE_VALUE) return;
-    GetFileSizeEx(shelf_file, &old); uint64_t most = (uint64_t)(cfg.shelf_gib * 1073741824.), third = (room.QuadPart + old.QuadPart) / 3; if (most > third) most = third;
+    uint64_t most = (uint64_t)(cfg.shelf_gib * 1073741824.), third = (room + old) / 3; if (most > third) most = third;
     units_total = (int)(most / pb); if (units_total > UNITS) units_total = UNITS;
     FILE *f = fopen(SHELF_LIST, "rb"); if (!f) return;
     uint64_t head[3]; if (fread(head, sizeof head, 1, f) == 1 && head[0] == 0x3276346e657771ull && head[1] == pb && head[2] == sb) for (Kept *k = shelf; k < shelf + SHELF; k++) {
@@ -426,7 +452,9 @@ int eng_open(const eng_cfg *c) {
     mcfg = (ModelCfg){names[0], names[1], names[2], "build/heat.bin", pages_total, c->vram_gib, c->verbose, 0, 0, e ? atoi(e) : 0};
     InitializeCriticalSection(&lock); InitializeConditionVariable(&wake); InitializeConditionVariable(&changed);
     thread = (HANDLE)_beginthreadex(NULL, 0, engine_main, NULL, 0, NULL); if (!thread) return 1;
-    SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef _WIN32
+    SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);      // Linux wants special rights for this
+#endif
     EnterCriticalSection(&lock); while (!open_state) SleepConditionVariableCS(&changed, &lock, INFINITE); LeaveCriticalSection(&lock);
     return 0;
 }

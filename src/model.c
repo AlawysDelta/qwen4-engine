@@ -1,17 +1,21 @@
 #include "model.h"
 #include "gpu.h"
 #include "iq_tables.h"
-#include <windows.h>
+#include "os.h"
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#define valloc vram_alloc       // glibc has a valloc of its own
 
 // ---------------------------------------------------------------- GGUF
 enum { G_F32 = 0, G_F16 = 1, G_Q8_0 = 8, G_Q4_K = 12, G_Q5_K = 13, G_Q6_K = 14, G_IQ2_XXS = 16, G_IQ2_XS = 17, G_IQ3_XXS = 18,
        G_IQ3_S = 21, G_IQ2_S = 22, G_IQ4_XS = 23, G_IQ1_M = 29, G_BF16 = 30 };
 typedef struct { char name[64]; uint64_t ne[4], offset, bytes; int type; } Tensor;
-typedef struct { const uint8_t *map; HANDLE file; uint64_t size, data; Tensor *t; int n; } Gguf;
+typedef struct { const uint8_t *map; uint64_t size, data; Tensor *t; int n; } Gguf;
 
 static const struct { int type, block, bytes; const char *name; } FORMATS[] = {
     {G_F32, 1, 4, "F32"}, {G_F16, 1, 2, "F16"}, {G_BF16, 1, 2, "BF16"}, {G_Q8_0, 32, 34, "Q8_0"}, {G_Q4_K, 256, 144, "Q4_K"}, {G_Q5_K, 256, 176, "Q5_K"},
@@ -29,12 +33,17 @@ static void skip_value(const uint8_t **p, uint32_t type) {
     } else *p += size[type];
 }
 static Gguf gguf_open(const char *path) {
-    Gguf g = {0}; LARGE_INTEGER sz;
-    g.file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
-    if (g.file == INVALID_HANDLE_VALUE) die("cannot open %s", path);
-    GetFileSizeEx(g.file, &sz); g.size = sz.QuadPart;
-    HANDLE m = CreateFileMappingA(g.file, NULL, PAGE_READONLY, 0, 0, NULL);
+    Gguf g = {0};
+#ifdef _WIN32
+    LARGE_INTEGER sz;
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+    if (f == INVALID_HANDLE_VALUE) die("cannot open %s", path);
+    GetFileSizeEx(f, &sz); g.size = sz.QuadPart;
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
     g.map = m ? MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) : NULL;
+#else
+    g.map = os_map(path, &g.size);
+#endif
     if (!g.map) die("cannot map %s", path);
     const uint8_t *p = g.map; if (memcmp(p, "GGUF", 4)) die("%s is not a GGUF file", path);
     p += 8; uint64_t nt = rd(&p, 8), nk = rd(&p, 8);
@@ -178,7 +187,7 @@ static void appraise(void) { float a = (float)(1 / grow), b = (float)LONG_TERM; 
 static int by_value(const void *a, const void *b) { double x = ((const Pick *)a)->value, y = ((const Pick *)b)->value; return x < y ? 1 : x > y ? -1 : 0; }
 static uint8_t *cold_host, *cold_dev; static size_t cold_left;
 static void *cold_alloc(size_t n, uint8_t **host, size_t layer_bytes) {      // the experts of a layer lie next to each other
-    if (cold_left < n) { cold_left = layer_bytes; void *d; cold_host = gpu_host_alloc(cold_left, &d); cold_dev = d; if (!cold_host) die("Windows refused to lock more RAM"); }
+    if (cold_left < n) { cold_left = layer_bytes; void *d; cold_host = gpu_host_alloc(cold_left, &d); cold_dev = d; if (!cold_host) die("the system refused to lock more RAM"); }
     *host = cold_host; void *d = cold_dev; cold_host += n; cold_dev += n; cold_left -= n; return d;
 }
 void model_return(void);
@@ -339,8 +348,11 @@ void model_load(const ModelCfg *c) {
     double t0 = now_s(); vram_used = 0; cold_left = 0; first_layer = 0; end_layer = LAYERS + 1; cut = LAYERS;
     static int opened; if (!opened)
     gpu_open(c->kernels, "build/kernels.co");
-    void *sd; stage = gpu_host_alloc(STAGE, &sd); stage_dev = sd; if (!stage) die("Windows refused to lock 64 MB of RAM");
+    void *sd; stage = gpu_host_alloc(STAGE, &sd); stage_dev = sd; if (!stage) die("the system refused to lock 64 MB of RAM");
     if (!opened) { file = gguf_open(c->model); grams = gguf_open(c->ngram); opened = 1; }
+#ifndef _WIN32
+    madvise((void *)file.map, file.size, MADV_SEQUENTIAL); madvise((void *)grams.map, grams.size, MADV_RANDOM);
+#endif
     if (grams.t[0].ne[0] != 128 || grams.t[0].type != G_Q8_0) die("the n-gram file must be the Q8_0 table");
     for (int i = 1; i < 16; i++) gram_offset[i] = gram_offset[i - 1] + gram_size[i - 1];
     embd = find("token_embd.weight");
@@ -399,7 +411,13 @@ void model_load(const ModelCfg *c) {
     double lanes = 420.0 * 1048576; vram_budget -= lanes;
     if (c->verbose) fprintf(stderr, "fixed weights: %.2f GiB\n", vram_used / 1073741824.);
     load_stages(); load_experts(c);
-    gpu_sync(); VirtualUnlock((void *)file.map, file.size);     // not locked, so this only hands the pages back: the weights are copied, and Windows can use the RAM
+    gpu_sync();
+    // hand the pages of the file back: the weights are copied, and the system can use the RAM
+#ifdef _WIN32
+    VirtualUnlock((void *)file.map, file.size);
+#else
+    madvise((void *)file.map, file.size, MADV_DONTNEED); madvise((void *)file.map, file.size, MADV_RANDOM);      // from here on only rows of the embedding are read
+#endif
     if (c->verbose) fprintf(stderr, "loaded in %.1f s, %.2f GiB of VRAM\n", now_s() - t0, vram_used / 1073741824.);
 }
 static void load_stages(void) {
@@ -492,6 +510,7 @@ static void gram_rows(const int32_t *tok, int p, uint64_t row[16]) {
     for (int n = 0; n < 2; n++) { m ^= (uint64_t)c[n + 1] * ngram.mult[n + 1]; for (int g = 0; g < 8; g++) row[n * 8 + g] = m % gram_size[n * 8 + g] + gram_offset[n * 8 + g]; }
 }
 static const uint8_t *gram_at(uint64_t row) { return grams.map + grams.data + grams.t[0].offset + row * 136; }
+#ifdef _WIN32
 static void prefetch(const int32_t *tokens, int pos, int n) {
     enum { MAXR = 4096 }; static __declspec(thread) WIN32_MEMORY_RANGE_ENTRY r[MAXR]; int k = 0;
     for (int i = 0; i < n; i++) {
@@ -508,8 +527,26 @@ void model_prefetch(const int32_t *tokens, int pos, int n) {
     Ahead *a = malloc(sizeof *a); int from = pos < 2 ? 0 : pos - 2; memcpy(a->tok, tokens + from, (pos + n - from) * 4); a->pos = pos - from; a->n = n;
     if (!TrySubmitThreadpoolCallback(ahead, a, NULL)) free(a);
 }
+#else
+// madvise takes one row at a time and may wait for the disk queue, so threads of the pool do it, also for a long prompt.
+enum { AHEAD_MAX = 128 };
+typedef struct { int pos, n; int32_t tok[AHEAD_MAX + 2]; } Ahead;
+static void ahead(void *p) {
+    Ahead *a = p;
+    for (int i = 0; i < a->n; i++) {
+        uint64_t row[16]; gram_rows(a->tok, a->pos + i, row);
+        for (int j = 0; j < 16; j++) { uintptr_t at = (uintptr_t)gram_at(row[j]), page = at & ~(uintptr_t)4095; madvise((void *)page, at + 136 - page, MADV_WILLNEED); }
+    }
+    free(a);
+}
+void model_prefetch(const int32_t *tokens, int pos, int n) {
+    for (int k; n > 0; pos += k, n -= k) {
+        k = n < AHEAD_MAX ? n : AHEAD_MAX; int from = pos < 2 ? 0 : pos - 2;
+        Ahead *a = malloc(sizeof *a); memcpy(a->tok, tokens + from, (pos + k - from) * 4); a->pos = pos - from; a->n = k; os_task(ahead, a);
+    }
+}
+#endif
 typedef struct { const int32_t *tok; int p; uint16_t *out; float *emb; } GramJob;
-static void CALLBACK gram_job(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WORK w);
 static struct { GramJob *j; volatile LONG next; int n; } jobs;
 static void one_job(GramJob *j) {
     uint64_t row[16]; gram_rows(j->tok, j->p, row); embed(j->emb, j->tok[j->p]);
@@ -518,7 +555,15 @@ static void one_job(GramJob *j) {
         for (int q = 0; q < 4; q++, b += 34) { float d = half_f(*(const uint16_t *)b); for (int i = 0; i < 32; i++) j->out[k * 128 + q * 32 + i] = f_half(d * (int8_t)b[2 + i]); }
     }
 }
-static void CALLBACK gram_job(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WORK w) { LONG k; while ((k = InterlockedIncrement(&jobs.next) - 1) < jobs.n) one_job(&jobs.j[k]); }
+static void gram_jobs(void *ctx) { LONG k; while ((k = InterlockedIncrement(&jobs.next) - 1) < jobs.n) one_job(&jobs.j[k]); }
+#ifdef _WIN32
+static void CALLBACK gram_job(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WORK w) { gram_jobs(ctx); }
+static void os_together(void (*fn)(void *), void *arg, int helpers) {      // fn is always gram_jobs
+    static PTP_WORK work; if (!work) work = CreateThreadpoolWork(gram_job, NULL, NULL);
+    for (int i = 0; i < helpers; i++) SubmitThreadpoolWork(work);
+    fn(arg); if (helpers) WaitForThreadpoolWorkCallbacks(work, FALSE);
+}
+#endif
 
 static void begin(Lane *l, const Span *s, int n) {
     int T = 0; l->longest = 0; l->maxblk = 0; l->nruns = n; l->blocks = 0;
@@ -621,14 +666,12 @@ static void one_layer(Lane *l, int il) {
 
 void lane_begin(Lane *l, const Span *s, int n) {
     begin(l, s, n);
-    static GramJob j[PREFILL_MAX]; static PTP_WORK work; int t = 0;
+    static GramJob j[PREFILL_MAX]; int t = 0;
     for (int i = 0; i < n; i++) for (int k = 0; k < s[i].n; k++, t++) j[t] = (GramJob){s[i].tokens, s[i].pos + k, l->gram + (size_t)t * H, l->emb + (size_t)t * H};
     if (t <= 4 * DECODE_MAX) for (int i = 0; i < n; i++) model_prefetch(s[i].tokens, s[i].pos, s[i].n);    // read the rows in parallel
-    if (!work) work = CreateThreadpoolWork(gram_job, NULL, NULL);
     jobs.j = j; jobs.n = t; jobs.next = 0;
     int helpers = t > 256 ? 24 : t > 4 ? 6 : 0;
-    for (int i = 0; i < helpers; i++) SubmitThreadpoolWork(work);
-    gram_job(NULL, NULL, NULL); if (helpers) WaitForThreadpoolWorkCallbacks(work, FALSE);
+    os_together(gram_jobs, NULL, helpers);
     if (!l->big && ahead_groups) {
         tick_base += 1000; ticking = 1; AheadArgs a = {stages, tick, (uint32_t *)tick + 32, tick_base, first_layer * 2, end_layer < LAYERS ? end_layer * 2 : STAGES, ahead_groups};
         gpu_run_beside(k_ahead, ahead_groups, 64, &a, sizeof a);

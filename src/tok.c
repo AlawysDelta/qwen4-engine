@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "os.h"
 
 enum { OTHER, LETTER, MARK, NUMBER, SPACE };
 enum { HASH_BITS = 19, HASH_SIZE = 1 << HASH_BITS, MAX_CONTROL = 64 };   // 248K tokens and as many merges
@@ -185,11 +185,12 @@ static int load(reader *r) {
 }
 
 int tok_open(const char *gguf) {
+    int err = -1;
+#ifdef _WIN32
     HANDLE f = CreateFileA(gguf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
     HANDLE map = f == INVALID_HANDLE_VALUE ? NULL : CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
     const uint8_t *p = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
     LARGE_INTEGER size = {0};
-    int err = -1;
     if (p) {
         GetFileSizeEx(f, &size);
         reader r = {p, p + size.QuadPart, 0};
@@ -198,6 +199,15 @@ int tok_open(const char *gguf) {
     }
     if (map) CloseHandle(map);
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+#else
+    uint64_t size;
+    const uint8_t *p = os_map(gguf, &size);
+    if (p) {
+        reader r = {p, p + size, 0};
+        err = load(&r);
+        os_unmap(p, size);
+    }
+#endif
     if (err) fprintf(stderr, "tok: no usable tokenizer in %s\n", gguf);
     return err;
 }

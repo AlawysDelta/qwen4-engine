@@ -44,6 +44,17 @@ There is no password on the API; it listens on this PC only. Files elsewhere: `.
 
 Options: `--port 9932 --ctx 262144 --vram GIB --draft 4 --shelf 10 --model FILE --ngram FILE`. Without `--vram` the engine takes what other programs leave free on the card. `--ctx` is the most tokens all chats together may keep on the card (they only take the room they use), `--shelf` the most disk space (GiB) for chats that no longer fit there.
 
+## Linux
+
+Needs gcc, make and AMD's HIP runtime with its compiler library (`libamdhip64.so.7`, `libamd_comgr.so.3`; on Arch: `hip-runtime-amd`, `comgr`), and access to `/dev/kfd` and `/dev/dri`. The weights go in the same places.
+
+    make                          makes build/qwen4
+    ./start.sh                    same options as start.cmd; Ctrl+C or SIGTERM saves the chats and stops
+
+What the program needs from the system is in `src/os.h` and `src/os_linux.c`. The limits for VRAM and locked RAM were measured on Windows and are not adjusted yet. `build/shelf.bin` is a normal file here, so stored chats are written to the SSD.
+
+Run on 22 December 2026 with a Ryzen 7 9700X, Arch Linux, kernel 7.3.9 and ROCm 10.2, `--vram 10.6`, second round (after `heat.bin` had learned from the same prompts): 225 tokens/s for one chat, 324 and 408 together for 2 and 4, reading 20,000 / 208,000 tokens at 4,530 / 4,098 tokens/s. The first round, with an empty `heat.bin`, gave 192, 250 and 291.
+
 ## How it works
 
 | file | what it does |

@@ -1,9 +1,20 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_RAND_S
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <windows.h>
-#include <process.h>
+#else
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <strings.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+#include "os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +23,18 @@
 #include "engine.h"
 #include "server.h"
 #include "tok.h"
+
+#ifndef _WIN32
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+#define SD_SEND SHUT_WR
+#define closesocket close
+#define WSAGetLastError() errno
+#define Sleep(ms) usleep((ms) * 1000)
+#define _strnicmp strncasecmp
+#define _time64(p) ((long long)time(p))
+#define rand_s(r) getrandom(r, sizeof *(r), 0)
+#endif
 
 enum { MAX_HEADERS = 64 << 10, MAX_BODY = 64 << 20, MAX_CONNECTIONS = 64, MAX_STOPS = 8, KEEP_ALIVE_MS = 10000 };
 
@@ -28,6 +51,15 @@ typedef struct {
     size_t body, body_n;   // where the body is in `in`
     int    keep_alive, gone;
 } conn;
+
+static void set_timeout(SOCKET s, int which, int ms) {
+#ifdef _WIN32
+    DWORD t = ms;
+#else
+    struct timeval t = {ms / 1000, ms % 1000 * 1000};
+#endif
+    setsockopt(s, SOL_SOCKET, which, (const char *)&t, sizeof t);
+}
 
 static void send_all(conn *c, const char *s, size_t n) {
     while (n && !c->gone) {
@@ -93,7 +125,7 @@ static int read_request(conn *c) {
     c->body = end + 4 - c->in.p;
     c->in.p[c->body - 2] = 0;            // the head is now a string that ends with "\r\n"
     c->keep_alive = 0;
-    if (sscanf_s(c->in.p, "%7s %127s", c->method, (unsigned)sizeof c->method, c->path, (unsigned)sizeof c->path) != 2) {
+    if (sscanf(c->in.p, "%7s %127s", c->method, c->path) != 2) {
         reply_error(c, 400, "not an HTTP request");
         return 0;
     }
@@ -110,13 +142,22 @@ static int read_request(conn *c) {
     return 1;
 }
 
-static int client_left(conn *c) {
+static int readable(SOCKET s) {     // now, without waiting
+#ifdef _WIN32
     fd_set set;
     struct timeval now = {0};
-    char byte;
     FD_ZERO(&set);
-    FD_SET(c->sock, &set);
-    if (!c->gone && select(0, &set, NULL, NULL, &now) == 1 && recv(c->sock, &byte, 1, MSG_PEEK) <= 0) c->gone = 1;
+    FD_SET(s, &set);
+    return select(0, &set, NULL, NULL, &now) == 1;
+#else
+    struct pollfd p = {s, POLLIN, 0};
+    return poll(&p, 1, 0) == 1;
+#endif
+}
+
+static int client_left(conn *c) {
+    char byte;
+    if (!c->gone && readable(c->sock) && recv(c->sock, &byte, 1, MSG_PEEK) <= 0) c->gone = 1;
     return c->gone;
 }
 
@@ -341,12 +382,19 @@ static void send_events(conn *c) {   // as one HTTP chunk
     c->out.n = 0;
 }
 
+static double now_ms(void) {
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return 1e3 * t.QuadPart / f.QuadPart;
+}
+
 // Passes the reply on as it comes. The engine must have accepted the request `id`.
 static void run_job(job *j, int id) {
     conn *c = j->c;
     int32_t batch[256];
     int used = 0, cancelled = 0, done = 0;
-    ULONGLONG last_sent = GetTickCount64();
+    double last_sent = now_ms();
 
     if (j->stream) {
         const char *head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n"
@@ -373,10 +421,10 @@ static void run_job(job *j, int id) {
 
         if (!cancelled) {
             take_tokens(j, batch, n);
-            if (j->stream && !c->out.n && GetTickCount64() - last_sent > KEEP_ALIVE_MS) sb_puts(&c->out, ": working\n\n");
+            if (j->stream && !c->out.n && now_ms() - last_sent > KEEP_ALIVE_MS) sb_puts(&c->out, ": working\n\n");
             if (j->stream && c->out.n) {
                 send_events(c);
-                last_sent = GetTickCount64();
+                last_sent = now_ms();
             }
             if (!done && (j->stopped || client_left(c))) {
                 eng_cancel(id);
@@ -542,7 +590,7 @@ static void handle(conn *c) {
 }
 
 static unsigned __stdcall serve(void *arg) {
-    conn c = {.sock = (SOCKET)arg};
+    conn c = {.sock = (SOCKET)(uintptr_t)arg};
     while (!c.gone && read_request(&c)) {
         handle(&c);
         if (!c.keep_alive) break;
@@ -551,8 +599,7 @@ static unsigned __stdcall serve(void *arg) {
     }
     // Closing with unread input would reset the connection and could lose the last answer.
     shutdown(c.sock, SD_SEND);
-    DWORD ms = 1000;
-    setsockopt(c.sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, sizeof ms);
+    set_timeout(c.sock, SO_RCVTIMEO, 1000);
     char drop[4096];
     for (int i = 0; i < 1000 && !c.gone && recv(c.sock, drop, sizeof drop, 0) > 0; i++) {}
     closesocket(c.sock);
@@ -563,18 +610,24 @@ static unsigned __stdcall serve(void *arg) {
 }
 
 int server_run(const char *host, int port, const char *model_alias) {
-    WSADATA wsa;
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((u_short)port)};
-    BOOL yes = 1;
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+    int yes = 1;
     alias = model_alias;
     if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost")) {
         fprintf(stderr, "server: only 127.0.0.1 is allowed, not %s\n", host);
         return 1;
     }
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#ifdef _WIN32
+    WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 1;
+    int alone = SO_EXCLUSIVEADDRUSE;
+#else
+    signal(SIGPIPE, SIG_IGN);       // writing to a client that left is an error of send, not the end of the program
+    int alone = SO_REUSEADDR;       // a port in use is still refused; this only skips the wait after a restart
+#endif
     SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
-    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&yes, sizeof yes);
+    setsockopt(listener, SOL_SOCKET, alone, (const char *)&yes, sizeof yes);
     if (bind(listener, (struct sockaddr *)&addr, sizeof addr) || listen(listener, SOMAXCONN)) {
         fprintf(stderr, "server: cannot listen on 127.0.0.1:%d (error %d)\n", port, WSAGetLastError());
         closesocket(listener);
@@ -584,12 +637,11 @@ int server_run(const char *host, int port, const char *model_alias) {
     for (;;) {
         SOCKET s = accept(listener, NULL, NULL);
         if (s == INVALID_SOCKET) { Sleep(10); continue; }
-        DWORD idle_ms = 10 * 60 * 1000, send_ms = 30 * 1000;    // a client that reads nothing for 30 s is gone
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&yes, sizeof yes);
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&idle_ms, sizeof idle_ms);
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&send_ms, sizeof send_ms);
+        set_timeout(s, SO_RCVTIMEO, 10 * 60 * 1000);
+        set_timeout(s, SO_SNDTIMEO, 30 * 1000);      // a client that reads nothing for 30 s is gone
         InterlockedIncrement(&connections);
-        uintptr_t t = connections <= MAX_CONNECTIONS ? _beginthreadex(NULL, 0, serve, (void *)s, 0, NULL) : 0;
+        uintptr_t t = connections <= MAX_CONNECTIONS ? _beginthreadex(NULL, 0, serve, (void *)(uintptr_t)s, 0, NULL) : 0;
         if (t) CloseHandle((HANDLE)t);
         else {
             closesocket(s);

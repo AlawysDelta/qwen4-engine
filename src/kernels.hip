@@ -797,7 +797,7 @@ KERNEL(512) choose(PickArgs a) {
             Best b = { v[0], l * 8 }; UNROLL for (u32 k = 1; k < 8; k++) b = best_of(b, (Best){ v[k], l * 8 + k });
             b = best_of(b, PASS(b, 0x67452301u, 0xEFCDAB89u)); b = best_of(b, PASS(b, 0x54761032u, 0xDCFE98BAu)); b = best_of(b, PASS(b, 0x32107654u, 0xBA98FEDCu)); b = best_of(b, PASS(b, 0xFEDCBA98u, 0x76543210u));
             b = best_of(b, (Best){ other_half(b.v), __builtin_amdgcn_permlanex16(0, b.id, 0x76543210u, 0xFEDCBA98u, false, false) });
-            UNROLL for (u32 k = 0; k < 8; k++) if (b.id == l * 8 + k) v[k] = -__builtin_inff();
+            UNROLL for (u32 k = 0; k < 8; k++) if (b.id == l * 8 + k) v[k] = -1e30f;
             top[r] = b.v; float e = __builtin_expf(b.v - top[0]); s += e; if (l == r) { w = e; mine = b.id; }
         }
         w /= s;
